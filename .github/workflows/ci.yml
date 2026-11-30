@@ -18,16 +18,45 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run repository guardrails
+      - name: Run repository file guardrails
         env:
           BANNED_WORDS: ${{ secrets.BANNED_WORDS }}
         run: python3 tools/check_repo.py --all
+
+      - name: Check commit messages (pull_request)
+        if: github.event_name == 'pull_request'
+        env:
+          BANNED_WORDS: ${{ secrets.BANNED_WORDS }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 tools/check_repo.py --commits "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          python3 tools/check_repo.py --text-env PR_TITLE --text-env PR_BODY
+
+      - name: Check commit messages (push)
+        if: github.event_name == 'push'
+        env:
+          BANNED_WORDS: ${{ secrets.BANNED_WORDS }}
+        run: |
+          before="${{ github.event.before }}"
+          head="${{ github.sha }}"
+          default_branch="${{ github.event.repository.default_branch }}"
+          if [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before^{commit}" 2>/dev/null; then
+            range="$before..$head"
+          elif git rev-parse --verify "origin/$default_branch" >/dev/null 2>&1; then
+            range="origin/$default_branch..$head"
+          else
+            range="$head^!"
+          fi
+          python3 tools/check_repo.py --commits "$range"
 
       - name: Run core unit tests
         run: python3 -m unittest discover -s core -t core

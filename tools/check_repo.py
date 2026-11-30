@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """仓库合规护栏检查器（兼容 Python 3.10+，仅用标准库）。
 
---staged 检查 Git 暂存区即将提交的索引对象（不读工作区未暂存修改）；--all 检查全部已跟踪文件。
-拦截六类问题：禁用词、个人信息、密钥、二进制与超限大文件、未登记素材、已知厂家图片指纹。
+支持检查模式：
+- --staged：检查 Git 暂存区即将提交的索引对象（不读工作区未暂存修改）。
+- --all：检查仓库内所有已跟踪文件。
+- --commit-msg <file>：检查提交信息文件（用于 commit-msg 钩子）。
+- --commits <range>：检查指定 Git 提交范围（如 base..head）内每条提交信息。
+- --text-env <ENV>：检查指定环境变量文本（如 PR_TITLE、PR_BODY），可重复指定。
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 MAX_FILE_BYTES = 1024 * 1024  # 单文件体积上限：1 MiB（1048576 字节）
 LEDGER_REL_PATH = "授权台账.md"
 DEFAULT_BANNED_WORDS_DISPLAY = "~/.config/mmp-platform/banned_words.txt"
+GIT_SCISSORS_LINE = "# ------------------------ >8 ------------------------"
 
 FORBIDDEN_EXTENSIONS: FrozenSet[str] = frozenset({
     ".apk", ".aab", ".so", ".hex", ".bin", ".img", ".jks", ".keystore",
@@ -52,19 +57,18 @@ SECRET_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"), "疑似 AWS 访问密钥"),
     (re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "疑似 GitHub 令牌"),
     (re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"), "疑似私钥块"),
-    (
-        re.compile(
-            r"""(?i)(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:api_key|secret|token|password)['"]?\s*[:=]\s*('''|\"\"\"|'|\")(?:\\.|(?!\1)[^\r\n])+\1"""
-        ),
-        "疑似硬编码密钥或口令赋值",
-    ),
 )
+SECRET_ASSIGN_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:api_key|secret|token|password)['"]?\s*[:=]\s*('''|\"\"\"|'|\")((?:\\.|(?!\1)[^\r\n])+)\1"""
+)
+# 文档和协议示例中的尖括号占位符（如 "<配对令牌>"），整串只含单一 <...> 时放行
+PLACEHOLDER_SECRET_RE = re.compile(r"^<[^<>\r\n]+>$")
 SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 PLACEHOLDER_VALUES = frozenset({"", "-", "todo", "tbd", "unknown", "待定", "待查", "未知", "无"})
 
 
 class ConfigError(Exception):
-    """检查器配置缺失或不可读（如 CI 未提供禁用词密钥）。"""
+    """检查器配置缺失、环境无效或 Git 调用失败。"""
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,10 @@ def git_blob_sha1(data: bytes) -> str:
 
 
 def _normalize_rel_path(path: str) -> str:
-    return unicodedata.normalize("NFC", path.strip().lstrip("./"))
+    norm = unicodedata.normalize("NFC", path.strip())
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
 
 
 def sanitize_path(text: str, banned_words: Sequence[str]) -> str:
@@ -176,10 +183,32 @@ def parse_asset_ledger(markdown_text: str) -> Tuple[Dict[str, AssetRecord], List
 
 
 def _run_git(repo_root: Path, args: Sequence[str]) -> bytes:
-    proc = subprocess.run(["git", *args], cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    try:
+        proc = subprocess.run(["git", *args], cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    except FileNotFoundError as exc:
+        raise ConfigError("错误：未找到 git 命令，无法执行仓库检查") from exc
     if proc.returncode != 0:
         raise ConfigError(f"git {' '.join(args)} 执行失败：{proc.stderr.decode('utf-8', errors='replace').strip()}")
     return proc.stdout
+
+
+def find_repo_root(cwd: Optional[Path] = None) -> Path:
+    """定位当前所在 Git 仓库根目录；不在仓库中时抛 ConfigError。"""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ConfigError("错误：未找到 git 命令，无法执行仓库检查") from exc
+    top = proc.stdout.strip()
+    if proc.returncode != 0 or not top:
+        raise ConfigError("错误：当前目录不在 Git 仓库中，请在仓库目录内运行")
+    return Path(top)
 
 
 def collect_target_files(repo_root: Path, staged: bool) -> Tuple[List[Tuple[str, bytes]], Optional[str]]:
@@ -218,6 +247,42 @@ def collect_target_files(repo_root: Path, staged: bool) -> Tuple[List[Tuple[str,
         files.append((rel_path, data))
     ledger_path = repo_root / LEDGER_REL_PATH
     return files, (ledger_path.read_text(encoding="utf-8") if ledger_path.is_file() else None)
+
+
+def check_text_lines(label: str, text: str, banned_words: Sequence[str]) -> List[Violation]:
+    """逐行扫描纯文本中的禁用词、个人信息与密钥。"""
+    violations: List[Violation] = []
+    lowered_words = [(idx, w.lower()) for idx, w in enumerate(banned_words, 1) if w]
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line_lower = line.lower()
+        for idx, w_lower in lowered_words:
+            if w_lower in line_lower:
+                violations.append(Violation(label, lineno, "禁用词", f"命中第 {idx} 个禁用词"))
+        if PHONE_RE.search(line):
+            violations.append(Violation(label, lineno, "个人信息", "疑似手机号（1 开头 11 位数字）"))
+        for match in EMAIL_RE.finditer(line):
+            addr = match.group(0).lower()
+            if "noreply" not in addr and "no-reply" not in addr:
+                violations.append(Violation(label, lineno, "个人信息", "疑似电子邮箱（非 noreply）"))
+                break
+        for pattern, rule_label in SECRET_RULES:
+            if pattern.search(line):
+                violations.append(Violation(label, lineno, "密钥", rule_label))
+        for match in SECRET_ASSIGN_RE.finditer(line):
+            if not PLACEHOLDER_SECRET_RE.match(match.group(2).strip()):
+                violations.append(Violation(label, lineno, "密钥", "疑似硬编码密钥或口令赋值"))
+                break
+    return violations
+
+
+def strip_commit_scissors(message: str) -> str:
+    """截断 git commit -v 剪切线及之后的 diff 内容，保留提交正文与常规行。"""
+    kept: List[str] = []
+    for line in message.splitlines():
+        if line == GIT_SCISSORS_LINE:
+            break
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def check_file_blob(
@@ -266,22 +331,7 @@ def check_file_blob(
             violations.append(Violation(norm_path, 1, "二进制或大文件", "文件不是合法的 UTF-8 文本"))
         return violations
 
-    lowered_words = [(idx, w.lower()) for idx, w in enumerate(banned_words, 1) if w]
-    for lineno, line in enumerate(text.splitlines(), 1):
-        line_lower = line.lower()
-        for idx, w_lower in lowered_words:
-            if w_lower in line_lower:
-                violations.append(Violation(norm_path, lineno, "禁用词", f"命中第 {idx} 个禁用词"))
-        if PHONE_RE.search(line):
-            violations.append(Violation(norm_path, lineno, "个人信息", "疑似手机号（1 开头 11 位数字）"))
-        for match in EMAIL_RE.finditer(line):
-            addr = match.group(0).lower()
-            if "noreply" not in addr and "no-reply" not in addr:
-                violations.append(Violation(norm_path, lineno, "个人信息", "疑似电子邮箱（非 noreply）"))
-                break
-        for pattern, label in SECRET_RULES:
-            if pattern.search(line):
-                violations.append(Violation(norm_path, lineno, "密钥", label))
+    violations.extend(check_text_lines(norm_path, text, banned_words))
     return violations
 
 
@@ -320,16 +370,76 @@ def check_repository(
     return violations, banned_words, warning
 
 
+def check_commit_msg_file(
+    msg_path: Path,
+    env: Optional[Mapping[str, str]] = None,
+    banned_words_file: Optional[Path] = None,
+) -> Tuple[List[Violation], List[str], Optional[str]]:
+    """检查 commit-msg 钩子传入的提交信息文件。"""
+    banned_words, warning = load_banned_words(env=env, banned_words_file=banned_words_file)
+    try:
+        raw = msg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"错误：无法以 UTF-8 读取提交信息文件 {msg_path}（{exc.__class__.__name__}）") from exc
+    cleaned = strip_commit_scissors(raw)
+    return check_text_lines("commit-msg", cleaned, banned_words), banned_words, warning
+
+
+def check_commit_range(
+    repo_root: Path,
+    rev_range: str,
+    env: Optional[Mapping[str, str]] = None,
+    banned_words_file: Optional[Path] = None,
+) -> Tuple[List[Violation], List[str], Optional[str]]:
+    """检查 Git 提交范围（如 base..head）内每一条提交的完整信息。"""
+    banned_words, warning = load_banned_words(env=env, banned_words_file=banned_words_file)
+    out = _run_git(repo_root, ["log", "-z", "--format=%H%x1f%B", rev_range])
+    violations: List[Violation] = []
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        sha_bytes, msg_bytes = record.split(b"\x1f", 1)
+        sha = sha_bytes.decode("ascii", errors="replace")[:12]
+        message = msg_bytes.decode("utf-8", errors="replace")
+        violations.extend(check_text_lines(f"commit:{sha}", message, banned_words))
+    return violations, banned_words, warning
+
+
+def check_text_envs(
+    env_names: Sequence[str],
+    env: Optional[Mapping[str, str]] = None,
+    banned_words_file: Optional[Path] = None,
+) -> Tuple[List[Violation], List[str], Optional[str]]:
+    """检查指定环境变量中的文本内容（用于 PR 标题与描述，避免 shell 注入）。"""
+    env_map = os.environ if env is None else env
+    banned_words, warning = load_banned_words(env=env_map, banned_words_file=banned_words_file)
+    violations: List[Violation] = []
+    for name in env_names:
+        if name not in env_map:
+            raise ConfigError(f"错误：未找到环境变量 {name}")
+        violations.extend(check_text_lines(f"env:{name}", env_map[name], banned_words))
+    return violations, banned_words, warning
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="检查仓库文件是否符合公开与安全护栏规则。")
+    parser = argparse.ArgumentParser(description="检查仓库文件、提交信息与 PR 文本是否符合护栏规则。")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--staged", action="store_true", help="只检查 Git 暂存区即将提交的内容")
     mode.add_argument("--all", action="store_true", help="检查仓库内所有已跟踪文件")
+    mode.add_argument("--commit-msg", type=Path, metavar="FILE", help="检查提交信息文件（用于 commit-msg 钩子）")
+    mode.add_argument("--commits", metavar="RANGE", help="检查指定提交范围（如 base..head）内各提交信息")
+    mode.add_argument("--text-env", action="append", metavar="ENV", help="检查指定环境变量中的文本内容")
     args = parser.parse_args(argv)
 
     try:
-        top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], stderr=subprocess.PIPE, text=True).strip()
-        violations, banned_words, warning = check_repository(Path(top), staged=args.staged)
+        if args.commit_msg is not None:
+            violations, banned_words, warning = check_commit_msg_file(args.commit_msg)
+        elif args.text_env is not None:
+            violations, banned_words, warning = check_text_envs(args.text_env)
+        elif args.commits is not None:
+            violations, banned_words, warning = check_commit_range(find_repo_root(), args.commits)
+        else:
+            violations, banned_words, warning = check_repository(find_repo_root(), staged=args.staged)
     except ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2

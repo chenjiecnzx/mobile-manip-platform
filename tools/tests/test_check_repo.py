@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -132,9 +134,34 @@ class ContentRuleUnitTest(unittest.TestCase):
                 hits = self._scan_text(sample + "\n")
                 self.assertTrue(any(v.rule == "密钥" for v in hits), f"未拦住样本 #{idx}")
 
-        # 空字符串占位与普通循环变量名不应误报
-        safe_code = 'empty = {"token": "", "name": "robot"}\nfor token in ("NaN", "Infinity"):\n    pass\n'
+        # 空字符串占位、尖括号占位符与普通循环变量名不应误报
+        safe_code = (
+            'empty = {"token": "", "name": "robot"}\n'
+            'hello = {"type": "hello", "token": "<配对令牌>"}\n'
+            'auth = {"api_' + 'key": "<YOUR_API_KEY>", "pass' + 'word": "<口令>"}\n'
+            'for token in ("NaN", "Infinity"):\n    pass\n'
+        )
         self.assertEqual(self._scan_text(safe_code, rel_path="sample.py"), [])
+
+        # 未闭合或尖括号外拼接像真值的，以及混合高危特征的占位符，仍须拦截
+        like_real_1 = '{"type": "hello", "to' + 'ken": "tok_live_12345"}'
+        like_real_2 = '{"type": "hello", "to' + 'ken": "<tag>real_secret"}'
+        like_real_3 = '{"type": "hello", "to' + 'ken": "<unclosed"}'
+        like_real_4 = '{"type": "hello", "to' + 'ken": "<sk-' + 'A1b2C3d4E5f6G7h8I9j0>"}'
+        for idx, bad_sample in enumerate((like_real_1, like_real_2, like_real_3, like_real_4), 1):
+            with self.subTest(like_real=idx):
+                hits = self._scan_text(bad_sample + "\n")
+                self.assertTrue(any(v.rule == "密钥" for v in hits), f"未拦住像真值样本 #{idx}")
+
+    def test_dot_directory_path_keeps_leading_dot(self) -> None:
+        self.assertEqual(check_repo._normalize_rel_path(".probe/a.md"), ".probe/a.md")
+        self.assertEqual(check_repo._normalize_rel_path("./.github/workflows/ci.yml"), ".github/workflows/ci.yml")
+        self.assertEqual(check_repo._normalize_rel_path("././.probe/a.md"), ".probe/a.md")
+
+        secret_word = "点目录" + "测试词"
+        hits = self._scan_text(f"提及 {secret_word}\n", rel_path=".probe/a.md", banned_words=(secret_word,))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].path, ".probe/a.md")
 
     def test_binary_extensions_and_large_files(self) -> None:
         for bad_name in ("app.APK", "RobotRemote.apk.1.1", "libkinematics.so.1", "model.onnx", "cert.pem"):
@@ -263,6 +290,91 @@ class GitIntegrationTest(unittest.TestCase):
                 repo, staged=True, env={}, banned_words_file=banned_file
             )
             self.assertEqual([v.rule for v in hits_orphan], ["未登记素材"])
+
+    def test_dot_directory_checked_from_disk_in_all_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_temp_repo(repo)
+            banned_file = repo / "words.txt"
+            secret_word = "磁盘点目录" + "禁用词"
+            banned_file.write_text(secret_word + "\n", encoding="utf-8")
+
+            dot_file = repo / ".probe" / "a.md"
+            dot_file.parent.mkdir()
+            dot_file.write_text("初始干净内容\n", encoding="utf-8")
+            plain_file = repo / "probe" / "a.md"
+            plain_file.parent.mkdir()
+            plain_file.write_text("不带点号的同名目录保持干净\n", encoding="utf-8")
+            _git(repo, "add", ".probe/a.md", "probe/a.md")
+            _git(repo, "commit", "-m", "add dot and plain dirs")
+
+            dot_file.write_text(f"修改后含 {secret_word}\n", encoding="utf-8")
+            hits, _, _ = check_repo.check_repository(repo, staged=False, env={}, banned_words_file=banned_file)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual((hits[0].path, hits[0].rule), (".probe/a.md", "禁用词"))
+
+    def test_commit_msg_commits_range_and_text_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_temp_repo(repo)
+            banned_file = repo / "words.txt"
+            secret_word = "提交消息" + "禁用词"
+            banned_file.write_text(secret_word + "\n", encoding="utf-8")
+
+            # 1. commit-msg 文件：截断 scissors 线后放行正常正文，但拦截正文中违规信息
+            msg_ok = repo / "MSG_OK"
+            msg_ok.write_text(
+                f"正常提交说明\n{check_repo.GIT_SCISSORS_LINE}\n# diff 里哪怕提到 {secret_word} 也已截断\n",
+                encoding="utf-8",
+            )
+            hits_ok, _, _ = check_repo.check_commit_msg_file(msg_ok, env={}, banned_words_file=banned_file)
+            self.assertEqual(hits_ok, [])
+
+            msg_bad = repo / "MSG_BAD"
+            phone = "1" + "3900139000"
+            msg_bad.write_text(f"包含 {secret_word}\n联系 {phone}\n", encoding="utf-8")
+            hits_bad, _, _ = check_repo.check_commit_msg_file(msg_bad, env={}, banned_words_file=banned_file)
+            self.assertEqual([(v.line, v.rule) for v in hits_bad], [(1, "禁用词"), (2, "个人信息")])
+
+            # 2. --commits 检查 base..head 范围内的每条提交信息
+            readme = repo / "README.md"
+            readme.write_text("base\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", "base commit")
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            readme.write_text("second\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-m", f"bad commit with {secret_word}")
+            head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            range_hits, _, _ = check_repo.check_commit_range(
+                repo, f"{base_sha}..{head_sha}", env={}, banned_words_file=banned_file
+            )
+            self.assertEqual(len(range_hits), 1)
+            self.assertEqual(range_hits[0].rule, "禁用词")
+
+            # 3. --text-env 检查 PR 标题与描述
+            pr_env = {"PR_TITLE": "正常标题", "PR_BODY": f"描述里误写 {secret_word}\n"}
+            env_hits, _, _ = check_repo.check_text_envs(
+                ["PR_TITLE", "PR_BODY"], env=pr_env, banned_words_file=banned_file
+            )
+            self.assertEqual([(v.path, v.rule) for v in env_hits], [("env:PR_BODY", "禁用词")])
+
+    def test_outside_git_repo_exits_2_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cwd = Path.cwd()
+            stderr = io.StringIO()
+            try:
+                os.chdir(tmp)
+                with contextlib.redirect_stderr(stderr):
+                    code = check_repo.main(["--all"])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(code, 2)
+            err_text = stderr.getvalue()
+            self.assertIn("不在 Git 仓库中", err_text)
+            self.assertNotIn("Traceback", err_text)
 
     def test_current_repository_passes_all_mode(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
