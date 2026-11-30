@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run repository guardrails
+        env:
+          BANNED_WORDS: ${{ secrets.BANNED_WORDS }}
+        run: python3 tools/check_repo.py --all
+
+      - name: Run core unit tests
+        run: python3 -m unittest discover -s core -t core
+
+      - name: Run rosorin adapter unit tests
+        run: python3 -m unittest discover -s adapters/rosorin -t adapters/rosorin
+
+      - name: Run guardrail tool unit tests
+        run: python3 -m unittest discover -s tools -t tools

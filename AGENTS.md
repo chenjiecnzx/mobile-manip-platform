@@ -80,9 +80,17 @@ PR 描述写五项：
 
 ## 6 常用命令
 
-在仓库根目录执行：
+每次新克隆仓库后，先在仓库根目录执行一次以启用本地提交前检查钩子：
 
 ```bash
+git config core.hooksPath .githooks
+```
+
+在仓库根目录执行护栏检查与单元测试：
+
+```bash
+python3 tools/check_repo.py --all
 python3 -m unittest discover -s core -t core
 python3 -m unittest discover -s adapters/rosorin -t adapters/rosorin
+python3 -m unittest discover -s tools -t tools
 ```
