@@ -8,6 +8,7 @@
 2. [技术路线](技术路线.md)：为什么这样设计。
 3. [接口台账](adapters/rosorin/接口台账.md)：厂商出厂系统的接口。
 4. [智能体协作规则](AGENTS.md)：写代码、开 PR、关口审查的规矩，人和智能体都照它做。
+5. [项目进度](进度.md) 与 [授权台账](授权台账.md)：当前进展、第三方依赖与素材登记。
 
 ## 目录
 
@@ -19,19 +20,29 @@ adapters/rosorin/        练手车的适配，只留在实验室
   rrc_protocol/codec.py    控制板串口协议的编解码
   rosorin_driver/          麦轮逆解、底盘指令超时、控制板会话
   接口台账.md
+tools/                   仓库合规检查与开发辅助脚本
+  check_repo.py            提交前与 CI 合规护栏检查器
 ```
 
 包名前缀 `mmp` 是 mobile manipulation platform 的缩写。
 
 厂家资料文件夹 `ROSOrin Pro智能小车(Orin NX)/` 也在本目录下，但已被 `.gitignore` 排除，不进仓库。
 
-## 跑测试
+## 克隆后初始化与跑测试
 
-在仓库根目录执行，需要 Python 3.10 以上，不需要安装任何第三方包：
+每次新克隆仓库后，先在仓库根目录执行一次以启用提交前护栏钩子：
 
 ```bash
+git config core.hooksPath .githooks
+```
+
+在仓库根目录执行检查与测试，需要 Python 3.10 以上，不需要安装任何第三方包：
+
+```bash
+python3 tools/check_repo.py --all
 python3 -m unittest discover -s core -t core
 python3 -m unittest discover -s adapters/rosorin -t adapters/rosorin
+python3 -m unittest discover -s tools -t tools
 ```
 
 ## 三条规矩
