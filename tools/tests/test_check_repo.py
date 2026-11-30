@@ -75,18 +75,25 @@ class ContentRuleUnitTest(unittest.TestCase):
     def test_banned_word_in_content_and_path_never_leaks_word(self) -> None:
         w1 = "内部代号" + "甲乙丙"
         w2 = "保密单位" + "丁戊己"
+        w3 = "AcMe" + "Lab"
         bad_path = f"docs/{w1}_说明.md"
-        violations = self._scan_text(f"第一行安全\n第二行提到{w2}\n", rel_path=bad_path, banned_words=(w1, w2))
-        self.assertEqual(len(violations), 2)
+        violations = self._scan_text(
+            f"第一行安全\n第二行提到{w2}\n第三行拼接英文 myacmelabxyz 与大写 ACMELAB\n",
+            rel_path=bad_path,
+            banned_words=(w1, w2, w3),
+        )
+        self.assertEqual(len(violations), 3)
         self.assertEqual(violations[0].rule, "禁用词")
         self.assertIn("第 1 个禁用词", violations[0].detail)
         self.assertEqual((violations[1].line, violations[1].rule), (2, "禁用词"))
         self.assertIn("第 2 个禁用词", violations[1].detail)
+        self.assertEqual((violations[2].line, violations[2].rule), (3, "禁用词"))
+        self.assertIn("第 3 个禁用词", violations[2].detail)
         # 无论 detail 还是脱敏后的路径都不能包含禁用词原文
-        safe_path = check_repo.sanitize_path(bad_path, (w1, w2))
+        safe_path = check_repo.sanitize_path(bad_path, (w1, w2, w3))
         for v in violations:
-            self.assertNotIn(w1, v.detail)
-            self.assertNotIn(w2, v.detail)
+            for w in (w1, w2, w3, w3.lower(), w3.upper()):
+                self.assertNotIn(w, v.detail)
         self.assertNotIn(w1, safe_path)
 
     def test_phone_detected_but_hex_packets_not_false_positive(self) -> None:
