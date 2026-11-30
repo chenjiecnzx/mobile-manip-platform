@@ -15,6 +15,7 @@ CRC8 覆盖功能码、数据长度和数据，不含帧头。多字节数值都
 from __future__ import annotations
 
 import enum
+import math
 import struct
 from typing import Iterable, List, Optional, Tuple
 
@@ -111,12 +112,15 @@ def motor_speeds(speeds: Iterable[Tuple[int, float]]) -> bytes:
 
     speeds: [(电机号 1~4, 轮子转速)]，转速单位是转每秒，正负号表示转向。
     线上的电机号从 0 起，所以这里减 1。
+    转速是 NaN 或无穷大时抛 ValueError：控制板收到这种值会怎样没有资料，不能发。
     """
     items = list(speeds)
     payload = bytes([0x01, len(items)])
     for motor_id, rps in items:
         if not 1 <= motor_id <= 4:
             raise ValueError(f"电机号 {motor_id} 不在 1~4")
+        if not math.isfinite(rps):
+            raise ValueError(f"电机 {motor_id} 的转速 {rps} 不是有限值")
         payload += struct.pack("<Bf", motor_id - 1, rps)
     return encode_frame(Func.MOTOR, payload)
 

@@ -7,14 +7,17 @@
 1. [操作方案](操作方案.md)：每一步谁做、怎么做、怎么算过关。参与项目先读这份。
 2. [技术路线](技术路线.md)：为什么这样设计。
 3. [接口台账](adapters/rosorin/接口台账.md)：厂商出厂系统的接口。
+4. [智能体协作规则](AGENTS.md)：写代码、开 PR、关口审查的规矩，人和智能体都照它做。
 
 ## 目录
 
 ```
 core/                    平台核心：纯 Python，不依赖 ROS 和具体硬件
   mmp_core/intents.py      意图校验器
+  evals/intents_zh.jsonl   大模型评测集
 adapters/rosorin/        练手车的适配，只留在实验室
   rrc_protocol/codec.py    控制板串口协议的编解码
+  rosorin_driver/          麦轮逆解、底盘指令超时、控制板会话
   接口台账.md
 ```
 

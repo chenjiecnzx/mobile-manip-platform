@@ -51,6 +51,11 @@ class EncodeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 codec.motor_speeds([(bad, 0.0)])
 
+    def test_motor_speed_not_finite(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                codec.motor_speeds([(1, 0.0), (2, bad)])
+
     def test_servo_set_positions(self):
         self.assertEqual(
             codec.bus_servo_set_positions(1000, [(1, 500), (10, 700)]), SERVO_SET

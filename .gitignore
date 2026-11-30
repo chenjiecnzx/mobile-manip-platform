@@ -19,3 +19,13 @@ __pycache__/
 *.img.gz
 *.db3
 *.mcap
+
+# 安装包、签名证书（App 只在仓库放源码）
+*.apk
+*.apk.*
+*.aab
+*.jks
+*.keystore
+
+# 本机交接材料，不公开
+/交接/
