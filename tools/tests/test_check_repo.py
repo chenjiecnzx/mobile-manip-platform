@@ -266,7 +266,7 @@ class GitIntegrationTest(unittest.TestCase):
         env.pop("GITHUB_ACTIONS", None)
         with tempfile.TemporaryDirectory() as tmp:
             fallback = Path(tmp) / "fallback_words.txt"
-            fallback.write_text("__mmp_test_placeholder_banned_word__\n", encoding="utf-8")
+            fallback.write_text("__mmp_test_" + "placeholder_banned_word__\n", encoding="utf-8")
             word_file = local_default if local_default.is_file() else fallback
             hits, _, _ = check_repo.check_repository(
                 repo_root, staged=False, env=env, banned_words_file=word_file
