@@ -9,16 +9,16 @@
 | `app/README.md` | A1~A2 | 本目录结构说明、仓库内外边界与 Android 原生构建基线 | 已建立 |
 | `app/接口清单.md` | A1 | 基线 App（`0.3.5`）接口盘点、车端 ROS 2 映射（静态阅读，待实测）、断连分析与素材台账 | 已建立 |
 | `app/协议v1设计.md` | A2 | App 与车端安全网关通信协议 v1、端口鉴权、超时限速与全链路故障矩阵（配套用例集位于 `core/evals/app_protocol_v1.jsonl`） | 本 PR 新增 |
-| `app/android/` | A4 | 经老师拍板授权纳入的纯净原生 Android 工程（基于 `OrinAutonomousConsole` 的 20 个纯净 Java 类与 17 套原创 XML 矢量图标，登记至 `授权台账.md`，并在 A4 完成协议 v1 替换与四项安全体验改造） | 规划中 |
+| `app/android/` | A4 | 经老师拍板授权纳入的纯净原生 Android 工程（基于 `OrinAutonomousConsole` 的 20 个纯净 Java 类与 17 套原创 XML 矢量图标，登记至 `授权台账.md` 并在 PR 中附 G4 照搬核对结果，在 A4 完成协议 v1 替换与四项安全体验改造） | 规划中 |
 
-> **车端网关与测试目录分层定案（详见 [协议v1设计.md](协议v1设计.md) 第 1.2 节）：** 不依赖 ROS 与硬件的协议校验、鉴权、会话状态机、限速与超时纯逻辑进入 `core/mmp_core/`（单测位于 `core/tests/`，直接由现有 CI 执行）；单端口 HTTP/WebSocket 服务与 ROS 2 节点接线进入 `adapters/rosorin/rosorin_app_gateway/`（单测位于 `adapters/rosorin/tests/`）。
+> **车端网关与测试目录分层定案（详见 [协议v1设计.md](协议v1设计.md) 第 1.2 节）：** 不依赖 ROS 与具体车型的协议校验、鉴权、会话状态机、陈旧包拦截、看门狗重武装与限速纯逻辑进入 `core/mmp_core/`（接收外部注入的 `GatewayProfile`，单测位于 `core/tests/`）；ROSOrin Pro 车型参数及单端口 HTTP/WebSocket 服务与 ROS 2 节点接线进入 `adapters/rosorin/rosorin_app_gateway/`（单测位于 `adapters/rosorin/tests/`）。
 
 ## 2. 仓库内外边界与合规要求
 
 1. **仓库外本地参考目录**：`0.3.5` 反编译还原验证工程与 `0.3.7` 离线对比源码留存于仓库外本地目录 `~/.local/share/mmp-platform/robot-remote-restored` 等处，不进入本公开仓库。
 2. **禁止入库项**：安装包（APK）、下位机固件（`.hex` / `.bin`）、签名证书（`.jks` / `.keystore` / 口令）、编译中间产物（`build/`）、厂商原始图片及任何反编译产物均不进入本仓库（遵守 `AGENTS.md` 第 2 节第 1~3 条）。
 3. **签名证书与配对密钥管理**：用于 APK 签名的证书及车端网关配对密钥（`~/.config/mmp-platform/gateway_key`）只私下保管，绝不写入仓库文件。
-4. **A4 手机端底座定案**：经老师拍板同意，A4 阶段以获得作者授权的 `01-autonomous-mobile-apk/autonomous-apk-src`（仅含 20 个纯净自研 Java 类与 17 套原创 XML 矢量资产，与厂商原图零重叠）为底座纳入 `app/android/`，纳入前先登记 [授权台账.md](../授权台账.md)，并完成四项改造：① 删除连接/亮屏自动归中机械臂调用；② 补回按住期间 `150 ms` 周期发送；③ 合入 Android 10+ `bindProcessToNetwork` 车机热点绑定与诊断；④ 修通自主任务 `/enter` 后视频流重绑与取色确认闭环。
+4. **A4 手机端底座定案**：经老师拍板同意，A4 阶段以获得作者授权的 `01-autonomous-mobile-apk/autonomous-apk-src`（仅含 20 个纯净自研 Java 类与 17 套原创 XML 矢量资产，与厂商原图零重叠）为底座纳入 `app/android/`，纳入前先登记 [授权台账.md](../授权台账.md)，在 A4 的 PR 中附上与 `wonderai-lab-decoded` 的 G4 照搬核对结果，并完成四项改造：① 删除连接/亮屏自动归中机械臂调用；② 补回按住期间 `150 ms` 周期发送；③ 合入 Android 10+ `bindProcessToNetwork` 车机热点绑定与诊断；④ 修通自主任务 `/enter` 后视频流重绑与取色确认闭环。
 
 ## 3. Android 原生构建基线
 
