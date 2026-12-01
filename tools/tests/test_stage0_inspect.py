@@ -30,9 +30,17 @@ class Stage0InspectTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_git_index_executable_bit_when_tracked(self) -> None:
-        # 仓库所在卷可能 core.filemode=false，检查脚本本身可读且可由 bash 执行
-        mode = SCRIPT_PATH.stat().st_mode
-        self.assertTrue(bool(mode & stat.S_IRUSR))
+        proc = subprocess.run(
+            ["git", "ls-files", "-s", "tools/stage0_inspect.sh"],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            self.skipTest("not in git repo")
+        self.assertTrue(proc.stdout.startswith("100755 "), proc.stdout)
 
     def test_inspect_sandbox_collects_all_sections_without_leaking_wifi_password(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,10 +52,18 @@ class Stage0InspectTest(unittest.TestCase):
             (fake_home / "ros2_ws").mkdir()
             (fake_home / "ros2_ws" / ".typerc").write_text("export MACHINE_TYPE=ROSOrin_Pro\n", encoding="utf-8")
             (fake_home / "wifi_manager").mkdir()
-            secret_key_name = "WIFI_STA_" + "PASSWORD"
-            secret_dummy = "DoNotLeak" + "ThisValue"
+            secret_key_a = "HW_WIFI_AP_" + "PASSWORD"
+            secret_key_b = "HW_WIFI_STA_" + "PASSWORD"
+            secret_key_c = "WIFI_STA_" + "PASSWORD"
+            secret_val_a = "DoNotLeak" + "ApSecret"
+            secret_val_b = "DoNotLeak" + "StaSecret"
+            secret_val_c = "DoNotLeak" + "LegacySecret"
             (fake_home / "wifi_manager" / "wifi_conf.py").write_text(
-                f'WIFI_MODE = 2\nWIFI_STA_SSID = "lab"\n{secret_key_name} = "{secret_dummy}"\n',
+                f'  WIFI_MODE = 2\n'
+                f'  HW_WIFI_SSID = "lab"\n'
+                f'  {secret_key_a} = "{secret_val_a}"\n'
+                f'  {secret_key_b} = "{secret_val_b}"\n'
+                f'{secret_key_c} = "{secret_val_c}"\n',
                 encoding="utf-8",
             )
 
@@ -97,8 +113,12 @@ class Stage0InspectTest(unittest.TestCase):
                 "WIFI_MODE = 2",
             ):
                 self.assertIn(keyword, out)
-            self.assertNotIn(secret_dummy, out)
-            self.assertNotIn(secret_key_name, out)
+            self.assertNotIn(secret_val_a, out)
+            self.assertNotIn(secret_val_b, out)
+            self.assertNotIn(secret_val_c, out)
+            self.assertNotIn(secret_key_a, out)
+            self.assertNotIn(secret_key_b, out)
+            self.assertNotIn(secret_key_c, out)
 
     def test_diff_dirs_lists_only_filenames_without_file_contents(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,6 +152,47 @@ class Stage0InspectTest(unittest.TestCase):
         text = TEMPLATE_5_3.read_text(encoding="utf-8")
         for marker in ("Ctrl+C", "手柄电源", "start_app_node.service", "kill -9", "USB 线", "Wi-Fi", "机械臂"):
             self.assertIn(marker, text)
+
+    def test_compare_src_cleans_up_temp_dir_and_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote_ws = root / "remote_ws"
+            vendor_src = root / "vendor_src"
+            fake_bin = root / "bin"
+            custom_tmpdir = root / "tmpdir"
+            (remote_ws / "src" / "pkg").mkdir(parents=True)
+            (vendor_src / "pkg").mkdir(parents=True)
+            fake_bin.mkdir()
+            custom_tmpdir.mkdir()
+
+            (remote_ws / "src" / "pkg" / "a.py").write_text("ONBOARD_SECRET\n", encoding="utf-8")
+            (vendor_src / "pkg" / "a.py").write_text("VENDOR_SECRET\n", encoding="utf-8")
+
+            fake_ssh = fake_bin / "ssh"
+            fake_ssh.write_text(
+                f'#!/usr/bin/env bash\n'
+                f'tar czf - -C "{remote_ws}" src\n',
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env['PATH']}"
+            env["TMPDIR"] = str(custom_tmpdir)
+
+            proc = subprocess.run(
+                ["bash", str(SCRIPT_PATH), "--compare-src", "ubuntu@fake", str(vendor_src)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("a.py", proc.stdout)
+            self.assertNotIn("ONBOARD_SECRET", proc.stdout)
+            self.assertNotIn("VENDOR_SECRET", proc.stdout)
+            self.assertEqual(list(custom_tmpdir.iterdir()), [])
 
 
 if __name__ == "__main__":
