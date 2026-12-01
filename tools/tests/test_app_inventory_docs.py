@@ -15,6 +15,7 @@ import check_repo  # noqa: E402
 ROOT_README = REPO_ROOT / "README.md"
 APP_README = REPO_ROOT / "app" / "README.md"
 APP_INVENTORY = REPO_ROOT / "app" / "接口清单.md"
+PROTOCOL_DOC = REPO_ROOT / "app" / "协议v1设计.md"
 PLAN_DOC = REPO_ROOT / "操作方案.md"
 
 EXPECTED_APK_IMAGES = (
@@ -47,10 +48,10 @@ class AppInventoryDocsTest(unittest.TestCase):
         for marker in (
             "app/README.md",
             "app/接口清单.md",
+            "app/协议v1设计.md",
             "app/android/",
-            "core/",
+            "core/mmp_core/",
             "adapters/rosorin/",
-            "cn.orinlab.rosorin",
             "0.3.5",
             "android-34",
             "build_apk.sh",
@@ -126,6 +127,33 @@ class AppInventoryDocsTest(unittest.TestCase):
     def test_gitignore_excludes_local_controlapp_dir(self) -> None:
         gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("/controlAPP/", gitignore_text)
+
+    def test_protocol_v1_doc_covers_gates_and_no_local_paths(self) -> None:
+        self.assertTrue(PROTOCOL_DOC.is_file())
+        text = PROTOCOL_DOC.read_text(encoding="utf-8")
+        for marker in (
+            "G1（接口和协议）",
+            "G3（网络和鉴权）",
+            "8765/tcp",
+            "ROS_LOCALHOST_ONLY=1",
+            "4000/tcp",
+            "HMAC-SHA256",
+            "compare_digest",
+            "bus_servo_stop",
+            "SetBusServoState",
+            "SystemClock.elapsedRealtime()",
+            "500 ms",
+            "GatewayProfile",
+            "0.50",
+            "0.20",
+            "静态阅读，待实测",
+            "core/evals/app_protocol_v1.jsonl",
+        ):
+            self.assertIn(marker, text)
+        self.assertNotIn("/Users/", text)
+        self.assertNotIn("/Volumes/", text)
+        self.assertNotIn("->", text)
+        self.assertNotIn("→", text)
 
 
 if __name__ == "__main__":
