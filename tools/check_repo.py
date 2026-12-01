@@ -25,6 +25,7 @@ MAX_FILE_BYTES = 1024 * 1024  # 单文件体积上限：1 MiB（1048576 字节�
 LEDGER_REL_PATH = "授权台账.md"
 DEFAULT_BANNED_WORDS_DISPLAY = "~/.config/mmp-platform/banned_words.txt"
 GIT_SCISSORS_LINE = "# ------------------------ >8 ------------------------"
+GIT_SCISSORS_NOTICE = "# Do not modify or remove the line above."
 
 FORBIDDEN_EXTENSIONS: FrozenSet[str] = frozenset({
     ".apk", ".aab", ".so", ".hex", ".bin", ".img", ".jks", ".keystore",
@@ -276,13 +277,12 @@ def check_text_lines(label: str, text: str, banned_words: Sequence[str]) -> List
 
 
 def strip_commit_scissors(message: str) -> str:
-    """截断 git commit -v 剪切线及之后的 diff 内容，保留提交正文与常规行。"""
-    kept: List[str] = []
-    for line in message.splitlines():
-        if line == GIT_SCISSORS_LINE:
-            break
-        kept.append(line)
-    return "\n".join(kept)
+    """仅当剪切线下一行是 Git 自带说明行时，截断剪切线及之后的 diff 内容。"""
+    lines = message.splitlines()
+    for idx, line in enumerate(lines):
+        if line == GIT_SCISSORS_LINE and idx + 1 < len(lines) and lines[idx + 1] == GIT_SCISSORS_NOTICE:
+            return "\n".join(lines[:idx])
+    return message
 
 
 def check_file_blob(

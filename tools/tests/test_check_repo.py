@@ -321,14 +321,24 @@ class GitIntegrationTest(unittest.TestCase):
             secret_word = "提交消息" + "禁用词"
             banned_file.write_text(secret_word + "\n", encoding="utf-8")
 
-            # 1. commit-msg 文件：截断 scissors 线后放行正常正文，但拦截正文中违规信息
+            # 1. commit-msg 文件：仅当剪切线后紧跟 Git 自带说明行时才截断；手写剪切线绕过不予截断
             msg_ok = repo / "MSG_OK"
             msg_ok.write_text(
-                f"正常提交说明\n{check_repo.GIT_SCISSORS_LINE}\n# diff 里哪怕提到 {secret_word} 也已截断\n",
+                f"正常提交说明\n{check_repo.GIT_SCISSORS_LINE}\n"
+                f"{check_repo.GIT_SCISSORS_NOTICE}\n"
+                f"# diff 里哪怕提到 {secret_word} 也已截断\n",
                 encoding="utf-8",
             )
             hits_ok, _, _ = check_repo.check_commit_msg_file(msg_ok, env={}, banned_words_file=banned_file)
             self.assertEqual(hits_ok, [])
+
+            msg_bypass = repo / "MSG_BYPASS"
+            msg_bypass.write_text(
+                f"试图手写剪切线\n{check_repo.GIT_SCISSORS_LINE}\n后面夹带 {secret_word}\n",
+                encoding="utf-8",
+            )
+            hits_bypass, _, _ = check_repo.check_commit_msg_file(msg_bypass, env={}, banned_words_file=banned_file)
+            self.assertEqual([(v.line, v.rule) for v in hits_bypass], [(3, "禁用词")])
 
             msg_bad = repo / "MSG_BAD"
             phone = "1" + "3900139000"
