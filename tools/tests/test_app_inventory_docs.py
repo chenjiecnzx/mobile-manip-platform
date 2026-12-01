@@ -123,6 +123,10 @@ class AppInventoryDocsTest(unittest.TestCase):
         self.assertNotIn("A5 之后", text)
         self.assertNotIn("S1 之后", text)
 
+    def test_gitignore_excludes_local_controlapp_dir(self) -> None:
+        gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("/controlAPP/", gitignore_text)
+
 
 if __name__ == "__main__":
     unittest.main()
