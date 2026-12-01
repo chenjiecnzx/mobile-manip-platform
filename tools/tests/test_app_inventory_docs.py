@@ -12,6 +12,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import check_repo  # noqa: E402
 
+ROOT_README = REPO_ROOT / "README.md"
 APP_README = REPO_ROOT / "app" / "README.md"
 APP_INVENTORY = REPO_ROOT / "app" / "接口清单.md"
 PLAN_DOC = REPO_ROOT / "操作方案.md"
@@ -46,16 +47,27 @@ class AppInventoryDocsTest(unittest.TestCase):
         for marker in (
             "app/README.md",
             "app/接口清单.md",
-            "app/gateway/",
             "app/android/",
+            "core/",
+            "adapters/rosorin/",
             "cn.orinlab.rosorin",
             "0.3.5",
             "android-34",
+            "build_apk.sh",
             "~/.local/share/mmp-platform/robot-remote-restored",
+            "A2；上车等 H1~H3",
+            "A2；联调等 A3",
+            "A3、H6",
+            "G2、G3、G4",
         ):
             self.assertIn(marker, text)
+        self.assertNotIn("app/gateway/", text)
+        self.assertNotIn("app/tests/", text)
         self.assertNotIn("/Users/", text)
         self.assertNotIn("/Volumes/", text)
+
+        root_text = ROOT_README.read_text(encoding="utf-8")
+        self.assertIn("app/", root_text)
 
     def test_app_inventory_covers_all_vendor_sha1s_and_static_markers(self) -> None:
         self.assertTrue(APP_INVENTORY.is_file())
@@ -68,7 +80,11 @@ class AppInventoryDocsTest(unittest.TestCase):
             self.assertIn(img_name, text, f"缺少图片台账条目: {img_name}")
 
         for marker in (
+            "src_ros2-main.zip",
+            "ecb9080d3ea47fed550c5ddaaa17c9aadf9e72c2",
             "静态阅读，待实测",
+            "rosbridge 拒收",
+            "src/example/example/self_driving/self_driving.py",
             "/controller/cmd_vel",
             "/app/cmd_vel",
             "/heartbeat",
@@ -88,9 +104,24 @@ class AppInventoryDocsTest(unittest.TestCase):
         self.assertTrue(PLAN_DOC.is_file())
         text = PLAN_DOC.read_text(encoding="utf-8")
         self.assertIn("### 3.4 App 与车端网关线", text)
+        self.assertIn("| 编号 | 任务 | 依赖 | 交付 |", text)
         self.assertIn("### 3.5 验收点", text)
-        for task_id in ("| A0 |", "| S1 |", "| A1 |", "| A2 |", "| A3 |", "| A4 |", "| A5 |"):
-            self.assertIn(task_id, text)
+        for marker in (
+            "| A0 |",
+            "| S1 |",
+            "| A1 |",
+            "| A2 |",
+            "| A3 |",
+            "| A4 |",
+            "| A5 |",
+            "A2；上车等 H1~H3",
+            "A2；联调等 A3",
+            "A3、H6",
+            "G2/G3/G4",
+        ):
+            self.assertIn(marker, text)
+        self.assertNotIn("A5 之后", text)
+        self.assertNotIn("S1 之后", text)
 
 
 if __name__ == "__main__":
