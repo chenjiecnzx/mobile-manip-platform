@@ -27,5 +27,6 @@ __pycache__/
 *.jks
 *.keystore
 
-# 本机交接材料，不公开
+# 本机交接与待审控制端材料，不公开
 /交接/
+/controlAPP/
