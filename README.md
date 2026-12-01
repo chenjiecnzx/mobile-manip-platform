@@ -20,9 +20,10 @@ adapters/rosorin/        练手车的适配，只留在实验室
   rrc_protocol/codec.py    控制板串口协议的编解码
   rosorin_driver/          麦轮逆解、底盘指令超时、控制板会话
   接口台账.md
-app/                     手机控制端目录规划与基线接口盘点
-  README.md                目录规划、仓库内外边界与 Android 构建基线
+app/                     手机控制端目录规划、接口盘点与通信协议规范
+  README.md                目录规划、仓库内外边界与 A4 原生底座定案
   接口清单.md              基线 App 接口盘点、断连分析与素材替换台账
+  协议v1设计.md            App 与车端安全网关通信协议 v1 设计说明
 tools/                   仓库合规检查与开发辅助脚本
   check_repo.py            提交前与 CI 合规护栏检查器
 ```
