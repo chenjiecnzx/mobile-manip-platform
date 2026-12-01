@@ -15,7 +15,10 @@
 ```
 core/                    平台核心：纯 Python，不依赖 ROS 和具体硬件
   mmp_core/intents.py      意图校验器
+  mmp_core/timeout.py      运动指令单调时钟超时器
+  mmp_core/app_gateway.py  车端 App 安全网关状态机与协议 v1 校验器
   evals/intents_zh.jsonl   大模型评测集
+  evals/app_protocol_v1.jsonl  App 协议 v1 回归测试用例集
 adapters/rosorin/        练手车的适配，只留在实验室
   rrc_protocol/codec.py    控制板串口协议的编解码
   rosorin_driver/          麦轮逆解、底盘指令超时、控制板会话
