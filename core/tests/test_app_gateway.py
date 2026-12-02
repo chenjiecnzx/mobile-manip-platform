@@ -139,19 +139,28 @@ class AppGatewayProtocolCasesRegressionTest(unittest.TestCase):
 
                 ctx = item["context"]
                 key_hex = ctx.get("pairing_key_hex", TEST_KEY)
-                eng = GatewayEngine(TEST_PROFILE, key_hex)
+                nonces = []
+                if ctx.get("has_active_controller"):
+                    nonces.append("1" * 32)
+                if ctx.get("nonce"):
+                    nonces.append(ctx["nonce"])
+                eng = GatewayEngine(
+                    TEST_PROFILE,
+                    key_hex,
+                    nonce_factory=(lambda: nonces.pop(0) if nonces else "2" * 32),
+                )
                 raw = item["raw"]
                 cli_ts_ms = raw["ts_ms"] if isinstance(raw, dict) and isinstance(raw.get("ts_ms"), int) else 10000
                 skew_ms = int(ctx.get("clock_skew_ms", 0))
                 now_s = (cli_ts_ms + skew_ms) / 1000.0
 
                 if ctx.get("has_active_controller"):
-                    eng.on_connect(99, "192.168.149.99", now_s, fixed_nonce="1" * 32)
+                    eng.on_connect(99, "192.168.149.99", now_s)
                     p99 = compute_auth_proof(key_hex, "1" * 32, "holder-99", False, 1, cli_ts_ms)
                     eng.on_message(99, {"v": 1, "type": "auth", "seq": 1, "ts_ms": cli_ts_ms,
                                         "body": {"client_id": "holder-99", "proof": p99, "takeover": False}}, now_s)
 
-                eng.on_connect(1, "192.168.149.10", now_s, fixed_nonce=ctx.get("nonce"))
+                eng.on_connect(1, "192.168.149.10", now_s)
                 if ctx.get("rate_limited"):
                     eng._ip_blocked_until["192.168.149.10"] = now_s + 30.0
 
@@ -161,13 +170,15 @@ class AppGatewayProtocolCasesRegressionTest(unittest.TestCase):
                     conn.client_id = "test-cli"
                     conn.nonce = None
                     conn.last_seq = int(ctx.get("last_seq", 0))
-                    conn.clock_offset_ms = 0
+                    conn.offset_samples = [(now_s, 0)]
                     eng.active_conn_id = 1
                     eng.last_session_msg_s = now_s
 
                 eng.mode = ctx.get("mode", eng.mode)
                 eng.estop = bool(ctx.get("estop", False))
                 eng.watchdog_tripped = bool(ctx.get("watchdog_tripped", False))
+                if ctx.get("arm_joints_deg") is not None:
+                    eng.arm_joints_deg = tuple(ctx["arm_joints_deg"])
                 if ctx.get("chassis_moving"):
                     eng.chassis_vel = (0.10, 0.0, 0.0)
                 if ctx.get("arm_moving"):
@@ -371,6 +382,86 @@ class AppGatewaySecurityAndSafetyUnitTest(unittest.TestCase):
         r_low = eng.on_message(1, {"v": 1, "type": "drive", "seq": seq, "ts_ms": cli_ms + 1100,
                                    "body": {"vx_mps": 0.05, "vy_mps": 0.0, "wz_radps": 0.0}}, srv_s + 1.1)
         self.assertEqual(r_low.replies[0][1]["body"]["code"], "BACKEND_UNAVAILABLE")
+
+        # 双向晶振漂移：客户端时钟比车端慢（2000 ppm 即每秒慢 2 ms，连续 200 拍历时 2000 秒累计偏慢 4000 ms）同样平滑跟踪
+        eng_slow, _ = _authed_engine(100.0)
+        s_seq, s_srv, s_cli = 1, 100.0, 100000
+        for _ in range(200):
+            s_seq += 1
+            s_srv += 10.0
+            s_cli += 9980
+            r_s = eng_slow.on_message(1, {"v": 1, "type": "drive", "seq": s_seq, "ts_ms": s_cli,
+                                          "body": {"vx_mps": 0.05, "vy_mps": 0.0, "wz_radps": 0.0}}, s_srv)
+            self.assertEqual(r_s.replies[0][1]["type"], "ack")
+
+    def test_adversarial_unauthed_inputs_never_raise(self) -> None:
+        eng, _ = _authed_engine(10.0, "192.168.149.20")
+        eng.on_connect(50, "10.0.0.50", 10.1)
+
+        # 1. 嵌套 2 万层 JSON 数组（防 RecursionError）
+        r_deep = eng.on_message(50, "[" * 20000 + "]" * 20000, 10.1)
+        self.assertEqual(r_deep.replies[0][1]["body"]["code"], "BAD_JSON")
+
+        # 2. 5000 位超大整数（防 Python int 字符串转换上限 ValueError）
+        r_huge = eng.on_message(50, '{"v": 1, "big": ' + ("9" * 5000) + "}", 10.1)
+        self.assertEqual(r_huge.replies[0][1]["body"]["code"], "BAD_JSON")
+
+        # 3. 64 个非 ASCII 字符的 proof（防 hmac.compare_digest 抛 TypeError）
+        r_non_ascii = eng.on_message(50, {
+            "v": 1, "type": "auth", "seq": 1, "ts_ms": 10100,
+            "body": {"client_id": "bad-01", "proof": "中" * 64, "takeover": False},
+        }, 10.1)
+        self.assertEqual(r_non_ascii.replies[0][1]["body"]["code"], "AUTH_FAILED")
+
+        # 4. 非 ASCII 视频票据 HTTP 头（防 hmac.compare_digest 抛 TypeError）
+        ok, status, _ = eng.authorize_video_request("Bearer " + ("中" * 64), "192.168.149.20", "rgb_main")
+        self.assertFalse(ok)
+        self.assertEqual(status, 401)
+
+    def test_stop_hold_redundant_zeros_active_close_cleanup_and_unknown_arm_slew(self) -> None:
+        eng, ticket = _authed_engine(10.0, "192.168.149.20")
+        # 未知关节遥测时：arm_jog J1 到 120 度按最坏 240 度 / 60 deg/s 拉长到 4.00 s；arm_pose 同样按最大跨度拉长
+        r_jog = eng.on_message(1, {"v": 1, "type": "arm_jog", "seq": 2, "ts_ms": 10100,
+                                   "body": {"joint": 1, "target_deg": 120.0, "duration_s": 0.20}}, 10.1)
+        self.assertTrue(r_jog.replies[0][1]["body"]["clamped"])
+        self.assertAlmostEqual(r_jog.hw_commands[0]["duration_s"], 4.00)
+
+        r_pose = eng.on_message(1, {"v": 1, "type": "arm_pose", "seq": 3, "ts_ms": 10200,
+                                    "body": {"pose": "stow"}}, 10.2)
+        self.assertGreaterEqual(r_pose.hw_commands[0]["duration_s"], 240.0 / 60.0)
+
+        # 行驶中收到已移除/未知连接（如鉴权超时刚清掉的 conn_id=999）发来的 stop：仍放行且后续 1.0 s 每拍补发零速
+        eng.on_message(1, {"v": 1, "type": "drive", "seq": 4, "ts_ms": 10300,
+                           "body": {"vx_mps": 0.15, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.3)
+        r_ghost_stop = eng.on_message(999, {"type": "stop"}, 10.4)
+        self.assertIn({"kind": "full_stop", "servo_ids": (1, 2, 3, 4, 5, 10)}, r_ghost_stop.hw_commands)
+        for dt in (0.05, 0.20, 0.50, 0.95):
+            self.assertIn({"kind": "zero_chassis"}, eng.on_tick(10.4 + dt).hw_commands)
+        self.assertNotIn({"kind": "zero_chassis"}, eng.on_tick(11.50).hw_commands)
+
+        # 自主模式下不补发零速抢底盘
+        eng.on_message(1, {"v": 1, "type": "set_mode", "seq": 5, "ts_ms": 11600,
+                           "body": {"mode": "auto", "mission": "lidar_avoid"}}, 11.6)
+        self.assertNotIn({"kind": "zero_chassis"}, eng.on_tick(11.65).hw_commands)
+
+        # 活跃会话误重发 auth 触发引擎关闭连接：必须同步全车停机、作废票据、清空 active_conn_id，且无连接期间 1.0 s 持续补零速
+        r_dup_auth = eng.on_message(1, {
+            "v": 1, "type": "auth", "seq": 6, "ts_ms": 11700,
+            "body": {"client_id": "pad-01", "proof": "a" * 64, "takeover": False},
+        }, 11.7)
+        self.assertIn({"kind": "full_stop", "servo_ids": (1, 2, 3, 4, 5, 10)}, r_dup_auth.hw_commands)
+        self.assertEqual(r_dup_auth.revoked_video_tickets, (ticket,))
+        self.assertIsNone(eng.active_conn_id)
+        self.assertEqual(eng.authorize_video_request(f"Bearer {ticket}", "192.168.149.20", "rgb_main")[1], 401)
+        self.assertIn({"kind": "zero_chassis"}, eng.on_tick(11.8).hw_commands)
+
+        # 新手机不带 takeover 即可正常连入，不会卡在 CONTROLLER_BUSY
+        w_new = eng.on_connect(2, "192.168.149.22", 12.0)
+        n_new = w_new.replies[0][1]["body"]["nonce"]
+        p_new = compute_auth_proof(TEST_KEY, n_new, "pad-02", False, 1, 12000)
+        r_new = eng.on_message(2, {"v": 1, "type": "auth", "seq": 1, "ts_ms": 12000,
+                                   "body": {"client_id": "pad-02", "proof": p_new, "takeover": False}}, 12.0)
+        self.assertEqual(r_new.replies[0][1]["type"], "auth_ok")
 
 
 if __name__ == "__main__":

@@ -11,14 +11,16 @@ import math
 import os
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from mmp_core.timeout import CmdTimeout
 
 MAX_WS_FRAME_BYTES = 65536  # WebSocket 单帧最大字节数（64 KiB）
 AUTH_TIMEOUT_S = 3.0        # 连接后完成鉴权超时，秒
+STOP_HOLD_S = 1.0           # 全车停机后持续每拍补发底盘零速的保持时长，秒
+DRIFT_WINDOW_S = 60.0       # 单调时钟最小时延基准滑动窗口，秒
 RATE_WINDOW_S = 60.0        # 鉴权失败统计滑动窗口，秒
 RATE_MAX_FAILURES = 5       # 窗口内最大允许鉴权失败次数
 RATE_FREEZE_S = 30.0        # 触发限流后冻结时长，秒
@@ -45,8 +47,8 @@ class GatewayProfile:
     missions: Tuple[str, ...]                              # 支持的自主任务枚举名
     streams: Mapping[str, str]                             # 视频源标识到相对路径白名单
     gripper_range_deg: Tuple[float, float] = (0.0, 120.0)  # 夹爪允许转角范围，度
-    arm_pose_duration_s: float = 1.50                      # 命名位姿运动时长，秒
-    max_arm_jog_duration_s: float = 2.00                   # 单次关节微调最长时长，秒
+    arm_pose_duration_s: float = 1.50                      # 命名位姿基准时长，秒
+    max_arm_jog_duration_s: float = 2.00                   # 单次关节微调请求上限时长，秒
     max_gripper_duration_s: float = 1.50                   # 单次夹爪动作最长时长，秒
     min_servo_duration_s: float = 0.20                     # 舵机动作最小时长，秒
     max_joint_speed_degps: float = 60.0                    # 关节最大允许角速度，度每秒
@@ -76,7 +78,8 @@ class _ConnSession:
     session_id: str = ""
     video_ticket: str = ""
     last_seq: int = 0
-    clock_offset_ms: int = 0  # 车端单调毫秒减客户端单调毫秒的滚动基准差
+    # 60 秒滑动窗口内的 (到达时刻秒, 单调时钟差毫秒) 样本，取窗口最小值实现双向晶振漂移跟踪
+    offset_samples: List[Tuple[float, int]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -164,16 +167,23 @@ def _valid_authed_body(msg_type: str, body: Mapping[str, Any], p: GatewayProfile
 class GatewayEngine:
     """车端 App 安全网关状态机（纯逻辑，输入单调时钟时刻与报文，输出动作与应答）。"""
 
-    def __init__(self, profile: GatewayProfile, pairing_key_hex: Optional[str]) -> None:
+    def __init__(
+        self,
+        profile: GatewayProfile,
+        pairing_key_hex: Optional[str],
+        nonce_factory: Optional[Callable[[], str]] = None,
+    ) -> None:
         self.profile = profile
         norm = pairing_key_hex.strip().lower() if isinstance(pairing_key_hex, str) else ""
         self._pairing_key_hex: Optional[str] = norm if _HEX64_RE.match(norm) else None
+        self._nonce_factory: Callable[[], str] = nonce_factory or (lambda: secrets.token_hex(16))
         self.mode, self.estop, self.mission = "stopped", False, "none"
         self.chassis_vel: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # vx, vy (m/s), wz (rad/s)
         self.watchdog_tripped, self.low_battery_cutoff = False, False
         self.drive_timeout = CmdTimeout(profile.drive_timeout_s)
         self.arm_moving_until_s: Optional[float] = None
         self.last_session_msg_s: float = 0.0
+        self._stop_hold_until_s: float = -1.0  # 全车停机后每拍补发零速的截止时刻，秒
         self.battery_mv: Optional[int] = None
         self.arm_joints_deg: Optional[Tuple[float, ...]] = None
         self.gripper_deg: Optional[float] = None
@@ -190,20 +200,35 @@ class GatewayEngine:
         return {"v": 1, "type": msg_type, "seq": self._srv_seq, "ack_seq": ack_seq,
                 "ts_ms": max(0, int(round(now_s * 1000))), "body": body}
 
-    def _err(self, cid: int, ack_seq: int, now_s: float, code: str, reason: str,
-             close: bool = False, hw: Tuple[Dict[str, Any], ...] = ()) -> GatewayStepResult:
-        if close:
-            self._conns.pop(cid, None)
-        frame = self._s2c("error", ack_seq, now_s, {"ok": False, "code": code, "reason": reason})
-        return GatewayStepResult(replies=((cid, frame),), close_conns=(cid,) if close else (), hw_commands=hw)
-
-    def _exec_full_stop(self) -> Dict[str, Any]:
+    def _exec_full_stop(self, now_s: float) -> Dict[str, Any]:
         self.chassis_vel = (0.0, 0.0, 0.0)
         self.drive_timeout.reset()
         self.arm_moving_until_s = None
         if self.mode == "auto":
             self.mode, self.mission = "manual", "none"
+        self._stop_hold_until_s = max(self._stop_hold_until_s, now_s + STOP_HOLD_S)
         return {"kind": "full_stop", "servo_ids": self.profile.all_servo_ids}
+
+    def _close_conn_cleanup(self, cid: int, now_s: float) -> Tuple[Tuple[str, ...], Tuple[Dict[str, Any], ...]]:
+        """移除连接；若该连接是当前活跃控制会话，同步执行全车停机、作废票据并清空活跃指针。"""
+        conn = self._conns.pop(cid, None)
+        if cid != self.active_conn_id:
+            return (), ()
+        self.active_conn_id, self.watchdog_tripped = None, False
+        if not self.estop:
+            self.mode, self.mission = "stopped", "none"
+        revoked = (conn.video_ticket,) if (conn is not None and conn.video_ticket) else ()
+        return revoked, (self._exec_full_stop(now_s),)
+
+    def _err(self, cid: int, ack_seq: int, now_s: float, code: str, reason: str,
+             close: bool = False, hw: Tuple[Dict[str, Any], ...] = ()) -> GatewayStepResult:
+        revoked: Tuple[str, ...] = ()
+        extra_hw: Tuple[Dict[str, Any], ...] = ()
+        if close:
+            revoked, extra_hw = self._close_conn_cleanup(cid, now_s)
+        frame = self._s2c("error", ack_seq, now_s, {"ok": False, "code": code, "reason": reason})
+        return GatewayStepResult(replies=((cid, frame),), close_conns=(cid,) if close else (),
+                                 revoked_video_tickets=revoked, hw_commands=extra_hw + hw)
 
     def _gate_error(self, cid: int, seq: int, now_s: float, req_mode: Optional[str]) -> Optional[GatewayStepResult]:
         if self.estop:
@@ -235,35 +260,38 @@ class GatewayEngine:
             "faults": faults,
         })
 
-    def on_connect(self, conn_id: int, client_ip: str, now_s: float,
-                   fixed_nonce: Optional[str] = None) -> GatewayStepResult:
-        nonce = fixed_nonce if (fixed_nonce and _HEX32_RE.match(fixed_nonce)) else secrets.token_hex(16)
+    def on_connect(self, conn_id: int, client_ip: str, now_s: float) -> GatewayStepResult:
+        cand = self._nonce_factory()
+        nonce = cand.lower() if (isinstance(cand, str) and _HEX32_RE.match(cand.lower())) else secrets.token_hex(16)
         self._conns[conn_id] = _ConnSession(conn_id, client_ip, now_s, nonce)
         return GatewayStepResult(replies=((conn_id, self._s2c(
             "welcome", 0, now_s, {"nonce": nonce, "server_version": "1.0", "auth_timeout_ms": 3000})),))
 
     def on_disconnect(self, conn_id: int, now_s: float) -> GatewayStepResult:
-        conn = self._conns.pop(conn_id, None)
-        if conn is None or conn_id != self.active_conn_id:
+        if conn_id not in self._conns and conn_id != self.active_conn_id:
             return GatewayStepResult()
-        self.active_conn_id, self.watchdog_tripped = None, False
-        if not self.estop:
-            self.mode, self.mission = "stopped", "none"
-        revoked = (conn.video_ticket,) if conn.video_ticket else ()
-        return GatewayStepResult(revoked_video_tickets=revoked, hw_commands=(self._exec_full_stop(),))
+        revoked, hw = self._close_conn_cleanup(conn_id, now_s)
+        return GatewayStepResult(revoked_video_tickets=revoked, hw_commands=hw)
 
     def on_tick(self, now_s: float) -> GatewayStepResult:
         closes = [cid for cid, c in list(self._conns.items())
                   if not c.authed and (now_s - c.connected_at_s) > AUTH_TIMEOUT_S]
         for cid in closes:
             self._conns.pop(cid, None)
+        hw: List[Dict[str, Any]] = []
+        zero_queued = False
+        # 全车停机后的 1.0 秒保持期内，无论当前有无活跃连接，非 auto 模式每拍持续补发零速
+        if self.mode != "auto" and now_s <= self._stop_hold_until_s:
+            hw.append({"kind": "zero_chassis"})
+            zero_queued = True
         if self.active_conn_id is None:
-            return GatewayStepResult(close_conns=tuple(closes))
-        aid, replies, hw = self.active_conn_id, [], []
+            return GatewayStepResult(close_conns=tuple(closes), hw_commands=tuple(hw))
+        aid, replies = self.active_conn_id, []
         if self.arm_moving_until_s is not None and now_s >= self.arm_moving_until_s:
             self.arm_moving_until_s = None
         if self.mode == "manual" and (self.chassis_vel != (0.0, 0.0, 0.0) or self.watchdog_tripped) and self.drive_timeout.expired(now_s):
-            hw.append({"kind": "zero_chassis"})
+            if not zero_queued:
+                hw.append({"kind": "zero_chassis"})
             if not self.watchdog_tripped:
                 self.chassis_vel, self.watchdog_tripped = (0.0, 0.0, 0.0), True
                 replies.append((aid, self._s2c("event", 0, now_s,
@@ -276,7 +304,7 @@ class GatewayEngine:
             replies.append((aid, self._s2c("event", 0, now_s,
                             {"event": "ARM_TIMEOUT_STOP", "detail": "0.60s 会话超时，已原地驻停机械臂与夹爪"})))
         if self.mode == "auto" and (now_s - self.last_session_msg_s) > self.profile.session_timeout_s:
-            hw.append(self._exec_full_stop())
+            hw.append(self._exec_full_stop(now_s))
             replies.append((aid, self._s2c("event", 0, now_s,
                             {"event": "MISSION_TIMEOUT", "detail": "0.60s 会话超时，已退出自主任务并全车停机"})))
         return GatewayStepResult(tuple(replies), tuple(closes), (), tuple(hw))
@@ -293,7 +321,7 @@ class GatewayEngine:
                 ev = self._s2c("event", 0, now_s, {"event": "LOW_BATTERY_CUTOFF",
                                                    "detail": f"电压 {self.battery_mv} mV 低于截止阈值"})
                 rep = ((self.active_conn_id, ev),) if self.active_conn_id is not None else ()
-                return GatewayStepResult(replies=rep, hw_commands=(self._exec_full_stop(),))
+                return GatewayStepResult(replies=rep, hw_commands=(self._exec_full_stop(now_s),))
         elif self.battery_mv is not None and self.battery_mv >= self.profile.low_battery_warn_mv:
             self.low_battery_cutoff = False
         return GatewayStepResult()
@@ -307,31 +335,32 @@ class GatewayEngine:
         active = self._conns.get(self.active_conn_id) if self.active_conn_id is not None else None
         if active is None or not isinstance(auth_header, str) or not auth_header.startswith("Bearer "):
             return False, 401, "缺少有效会话或 Bearer 视频票据"
-        ticket = auth_header[7:].strip()
-        if not ticket or not hmac.compare_digest(ticket, active.video_ticket):
+        ticket = auth_header[7:].strip().lower()
+        if not _HEX64_RE.match(ticket) or not hmac.compare_digest(
+            ticket.encode("ascii"), active.video_ticket.encode("ascii")
+        ):
             return False, 401, "视频票据无效或已作废"
         return (True, 200, src) if client_ip == active.client_ip else (False, 403, "源地址与控制会话不一致")
 
     def on_message(self, conn_id: int, raw: Union[str, Mapping[str, Any]], now_s: float) -> GatewayStepResult:
         conn = self._conns.get(conn_id)
-        if conn is None:
-            return GatewayStepResult()
         if isinstance(raw, str):
             if len(raw.encode("utf-8")) > MAX_WS_FRAME_BYTES:
-                return self._err(conn_id, 0, now_s, "BAD_JSON", "单帧超出 64 KiB 上限")
+                return self._err(conn_id, 0, now_s, "BAD_JSON", "单帧超出 64 KiB 上限") if conn else GatewayStepResult()
             try:
                 obj = json.loads(raw)
-            except json.JSONDecodeError:
-                return self._err(conn_id, 0, now_s, "BAD_JSON", "非法 JSON")
+            except (ValueError, RecursionError):
+                return self._err(conn_id, 0, now_s, "BAD_JSON", "非法或超限 JSON") if conn else GatewayStepResult()
         else:
             obj = raw
         if not isinstance(obj, Mapping):
-            return self._err(conn_id, 0, now_s, "BAD_JSON", "顶层必须是 JSON 对象")
+            return self._err(conn_id, 0, now_s, "BAD_JSON", "顶层必须是 JSON 对象") if conn else GatewayStepResult()
 
-        if obj.get("type") == "stop":  # 最高优先级：免鉴权、免限流、免序号与模式检查
-            stop_cmd, self.watchdog_tripped = self._exec_full_stop(), False
+        # 最高优先级：先识别 stop，即使连接已从会话表移除也必须执行全车物理停机
+        if obj.get("type") == "stop":
+            stop_cmd, self.watchdog_tripped = self._exec_full_stop(now_s), False
             ack_seq = obj["seq"] if _in_int(obj.get("seq"), 1, 2147483647) else 0
-            is_ctrl = (conn_id == self.active_conn_id and conn.authed)
+            is_ctrl = (conn is not None and conn_id == self.active_conn_id and conn.authed)
             body = obj.get("body")
             if is_ctrl and isinstance(body, Mapping) and set(body) <= {"latch_estop"} and body.get("latch_estop") is True:
                 self.estop, self.mode, self.mission = True, "stopped", "none"
@@ -341,6 +370,8 @@ class GatewayEngine:
                 reps.append((conn_id, self.build_state_frame(now_s)))
             return GatewayStepResult(replies=tuple(reps), hw_commands=(stop_cmd,))
 
+        if conn is None:
+            return GatewayStepResult()
         if set(obj) != {"v", "type", "seq", "ts_ms", "body"} or not _is_int(obj["v"]):
             return self._err(conn_id, 0, now_s, "BAD_ENVELOPE", "顶层信封非法")
         v, msg_type, seq, ts_ms, body = obj["v"], obj["type"], obj["seq"], obj["ts_ms"], obj["body"]
@@ -358,14 +389,27 @@ class GatewayEngine:
         conn.last_seq = seq
         if not _valid_authed_body(msg_type, body, self.profile):
             return self._err(conn_id, seq, now_s, "INVALID_ARGS", f"{msg_type} 参数格式或范围非法")
+
         sample_offset = max(0, int(round(now_s * 1000))) - ts_ms
-        skew_ms = sample_offset - conn.clock_offset_ms
-        if -self.profile.stale_threshold_ms <= skew_ms < 0:  # 最小时延滚动校准，消除初始抖动与晶振微漂移
-            conn.clock_offset_ms, skew_ms = sample_offset, 0
+        recent = [(t, off) for t, off in conn.offset_samples if (now_s - t) <= DRIFT_WINDOW_S]
+        if not recent and conn.offset_samples:
+            recent = [conn.offset_samples[-1]]
+        baseline = min(off for _, off in recent) if recent else sample_offset
+        skew_ms = sample_offset - baseline
         if msg_type in MOTION_OR_MODE_TYPES and abs(skew_ms) > self.profile.stale_threshold_ms:
-            return self._err(conn_id, seq, now_s, "STALE_COMMAND", "单调时钟滞后超 500 ms", hw=(self._exec_full_stop(),))
+            return self._err(conn_id, seq, now_s, "STALE_COMMAND", "单调时钟滞后超 500 ms",
+                             hw=(self._exec_full_stop(now_s),))
+        if not recent or (now_s - recent[-1][0]) >= 0.5 or sample_offset < baseline:
+            recent.append((now_s, sample_offset))
+        conn.offset_samples = recent[-64:]
         self.last_session_msg_s = now_s
         return self._dispatch_authed(conn_id, msg_type, seq, body, now_s)
+
+    def _record_ip_failure(self, ip: str, now_s: float) -> None:
+        hist = [t for t in self._ip_failures.get(ip, []) if (now_s - t) <= RATE_WINDOW_S] + [now_s]
+        self._ip_failures[ip] = hist
+        if len(hist) >= RATE_MAX_FAILURES:
+            self._ip_blocked_until[ip] = now_s + RATE_FREEZE_S
 
     def _handle_auth(self, conn: _ConnSession, seq: int, ts_ms: int,
                      body: Mapping[str, Any], now_s: float) -> GatewayStepResult:
@@ -379,15 +423,16 @@ class GatewayEngine:
             return self._err(cid, seq, now_s, "RATE_LIMITED", "源地址暂时限流", close=True)
         nonce, conn.nonce = conn.nonce, None
         if nonce is None or conn.authed:
-            return self._err(cid, seq, now_s, "AUTH_FAILED", "挑战码已失效", close=True)
+            return self._err(cid, seq, now_s, "AUTH_FAILED", "挑战码已失效或会话已鉴权", close=True)
         if self._pairing_key_hex is None or not self.backend_ready:
             return self._err(cid, seq, now_s, "BACKEND_UNAVAILABLE", "网关锁定或后端未就绪", close=True)
-        if not hmac.compare_digest(compute_auth_proof(self._pairing_key_hex, nonce, cid_str, takeover, seq, ts_ms),
-                                   proof.lower()):
-            hist = [t for t in self._ip_failures.get(conn.client_ip, []) if (now_s - t) <= RATE_WINDOW_S] + [now_s]
-            self._ip_failures[conn.client_ip] = hist
-            if len(hist) >= RATE_MAX_FAILURES:
-                self._ip_blocked_until[conn.client_ip] = now_s + RATE_FREEZE_S
+        proof_low = proof.lower()
+        if not _HEX64_RE.match(proof_low):
+            self._record_ip_failure(conn.client_ip, now_s)
+            return self._err(cid, seq, now_s, "AUTH_FAILED", "挑战应答摘要非十六进制", close=True)
+        expected = compute_auth_proof(self._pairing_key_hex, nonce, cid_str, takeover, seq, ts_ms)
+        if not hmac.compare_digest(expected.encode("ascii"), proof_low.encode("ascii")):
+            self._record_ip_failure(conn.client_ip, now_s)
             return self._err(cid, seq, now_s, "AUTH_FAILED", "挑战应答摘要不匹配", close=True)
         self._ip_failures.pop(conn.client_ip, None)
 
@@ -396,16 +441,16 @@ class GatewayEngine:
             if not takeover:
                 return self._err(cid, seq, now_s, "CONTROLLER_BUSY", "已有活跃控制者在线", close=True)
             old_id = self.active_conn_id
-            old_conn = self._conns.pop(old_id, None)
-            hw.append(self._exec_full_stop())
+            old_conn = self._conns.get(old_id)
             if old_conn is not None:
-                if old_conn.video_ticket:
-                    revoked.append(old_conn.video_ticket)
                 replies.append((old_id, self._s2c("event", 0, now_s,
                                 {"event": "SESSION_SUPERSEDED", "detail": f"已被 {cid_str} 接管"})))
+            rev, stop_hw = self._close_conn_cleanup(old_id, now_s)
+            revoked.extend(rev)
+            hw.extend(stop_hw)
             closes.append(old_id)
         conn.authed, conn.client_id, conn.last_seq = True, cid_str, seq
-        conn.clock_offset_ms = max(0, int(round(now_s * 1000))) - ts_ms
+        conn.offset_samples = [(now_s, max(0, int(round(now_s * 1000))) - ts_ms)]
         conn.session_id, conn.video_ticket = secrets.token_hex(16), secrets.token_hex(32)
         self.active_conn_id, self.last_session_msg_s, self.watchdog_tripped = cid, now_s, False
         self.drive_timeout.reset()
@@ -442,8 +487,10 @@ class GatewayEngine:
             return gate
 
         if msg_type == "set_mode":
-            stop_cmd = self._exec_full_stop()
+            stop_cmd = self._exec_full_stop(now_s)
             self.watchdog_tripped, self.mode, self.mission = False, body["mode"], body["mission"]
+            if self.mode == "auto":
+                self._stop_hold_until_s = -1.0  # 自主模式下不抢底盘话题
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": False, "detail": f"mode:{self.mode}"})
             return GatewayStepResult(replies=((cid, ack), (cid, self.build_state_frame(now_s))),
                                      hw_commands=(stop_cmd, {"kind": "set_mode", "mode": self.mode, "mission": self.mission}))
@@ -464,7 +511,11 @@ class GatewayEngine:
                 return self._err(cid, seq, now_s, "WATCHDOG_LATCHED", "看门狗跳闸后须先发零速或 stop 解锁")
             cx, cy, cw = _clamp_sym(vx, p.max_vx_mps), _clamp_sym(vy, p.max_vy_mps), _clamp_sym(wz, p.max_wz_radps)
             self.chassis_vel = (cx, cy, cw)
-            self.drive_timeout.reset() if (cx, cy, cw) == (0.0, 0.0, 0.0) else self.drive_timeout.feed(now_s)
+            if (cx, cy, cw) == (0.0, 0.0, 0.0):
+                self.drive_timeout.reset()
+            else:
+                self._stop_hold_until_s = -1.0
+                self.drive_timeout.feed(now_s)
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": (cx, cy, cw) != (vx, vy, wz), "detail": "ok"})
             return GatewayStepResult(replies=((cid, ack),),
                                      hw_commands=({"kind": "drive", "vx_mps": cx, "vy_mps": cy, "wz_radps": cw},))
@@ -472,20 +523,35 @@ class GatewayEngine:
             if self.chassis_vel != (0.0, 0.0, 0.0):
                 return self._err(cid, seq, now_s, "MOTION_INTERLOCK", "底盘移动中禁止整臂复位")
             pose = body["pose"]
-            self.arm_moving_until_s = now_s + p.arm_pose_duration_s
+            targets = p.arm_poses_deg[pose]
+            max_delta = 0.0
+            for idx, tgt in enumerate(targets):
+                j_num = idx + 1
+                if self.arm_joints_deg is not None and idx < len(self.arm_joints_deg):
+                    delta = abs(tgt - self.arm_joints_deg[idx])
+                else:
+                    low, high = p.joint_limits_deg[j_num]
+                    delta = max(abs(tgt - low), abs(tgt - high))
+                max_delta = max(max_delta, delta)
+            dur = max(p.arm_pose_duration_s, max_delta / p.max_joint_speed_degps)
+            self.arm_moving_until_s = now_s + dur
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": False, "detail": f"pose:{pose}"})
             return GatewayStepResult(replies=((cid, ack),), hw_commands=({
-                "kind": "arm_pose", "pose": pose, "joints_deg": p.arm_poses_deg[pose],
-                "duration_s": p.arm_pose_duration_s},))
+                "kind": "arm_pose", "pose": pose, "joints_deg": targets, "duration_s": dur},))
         if msg_type == "arm_jog":
             j, target, dur, clamped = int(body["joint"]), float(body["target_deg"]), float(body["duration_s"]), False
+            low, high = p.joint_limits_deg[j]
             if self.arm_joints_deg is not None and (j - 1) < len(self.arm_joints_deg):
                 cur, max_step = self.arm_joints_deg[j - 1], p.max_joint_speed_degps * p.max_arm_jog_duration_s
                 if abs(target - cur) > max_step:
                     target, clamped = cur + math.copysign(max_step, target - cur), True
                 min_dur = max(p.min_servo_duration_s, abs(target - cur) / p.max_joint_speed_degps)
-                if dur < min_dur:
-                    dur, clamped = min(p.max_arm_jog_duration_s, min_dur), True
+            else:
+                # 关节遥测未知时按限位最远端计算最坏跨度所需时长，保证角速度绝不超过 60 deg/s
+                worst_delta = max(abs(target - low), abs(target - high))
+                min_dur = max(p.min_servo_duration_s, worst_delta / p.max_joint_speed_degps)
+            if dur < min_dur:
+                dur, clamped = min_dur, True
             self.arm_moving_until_s = now_s + dur
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": clamped, "detail": "arm_jog_ok"})
             return GatewayStepResult(replies=((cid, ack),), hw_commands=({

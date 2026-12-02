@@ -37,18 +37,10 @@ r 是轮子半径，Ωi 是轮子转速（弧度每秒），si 是辊子方向�
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Tuple
 
-try:
-    from mmp_core.timeout import CmdTimeout
-except ModuleNotFoundError:  # 单独以 adapters/rosorin 为顶层跑单测时补入 core/
-    _CORE_DIR = str(Path(__file__).resolve().parents[3] / "core")
-    if _CORE_DIR not in sys.path:
-        sys.path.insert(0, _CORE_DIR)
-    from mmp_core.timeout import CmdTimeout
+from mmp_core.timeout import CmdTimeout
 
 __all__ = ["Geometry", "ROSORIN_PRO", "twist_to_motor_rps", "CmdTimeout"]
 
