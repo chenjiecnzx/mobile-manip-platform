@@ -179,7 +179,7 @@ class GatewayEngine:
         self._nonce_factory: Callable[[], str] = nonce_factory or (lambda: secrets.token_hex(16))
         self.mode, self.estop, self.mission = "stopped", False, "none"
         self.chassis_vel: Tuple[float, float, float] = (0.0, 0.0, 0.0)  # vx, vy (m/s), wz (rad/s)
-        self.watchdog_tripped, self.low_battery_cutoff = False, False
+        self.watchdog_tripped, self.rearm_required, self.low_battery_cutoff = False, False, False
         self.drive_timeout = CmdTimeout(profile.drive_timeout_s)
         self.arm_moving_until_s: Optional[float] = None
         self.last_session_msg_s: float = 0.0
@@ -200,12 +200,14 @@ class GatewayEngine:
         return {"v": 1, "type": msg_type, "seq": self._srv_seq, "ack_seq": ack_seq,
                 "ts_ms": max(0, int(round(now_s * 1000))), "body": body}
 
-    def _exec_full_stop(self, now_s: float) -> Dict[str, Any]:
+    def _exec_full_stop(self, now_s: float, latch_rearm: bool = True) -> Dict[str, Any]:
         self.chassis_vel = (0.0, 0.0, 0.0)
         self.drive_timeout.reset()
         self.arm_moving_until_s = None
         if self.mode == "auto":
             self.mode, self.mission = "manual", "none"
+        if latch_rearm and self.active_conn_id is not None:
+            self.rearm_required = True
         self._stop_hold_until_s = max(self._stop_hold_until_s, now_s + STOP_HOLD_S)
         return {"kind": "full_stop", "servo_ids": self.profile.all_servo_ids}
 
@@ -214,11 +216,11 @@ class GatewayEngine:
         conn = self._conns.pop(cid, None)
         if cid != self.active_conn_id:
             return (), ()
-        self.active_conn_id, self.watchdog_tripped = None, False
+        self.active_conn_id, self.watchdog_tripped, self.rearm_required = None, False, False
         if not self.estop:
             self.mode, self.mission = "stopped", "none"
         revoked = (conn.video_ticket,) if (conn is not None and conn.video_ticket) else ()
-        return revoked, (self._exec_full_stop(now_s),)
+        return revoked, (self._exec_full_stop(now_s, latch_rearm=False),)
 
     def _err(self, cid: int, ack_seq: int, now_s: float, code: str, reason: str,
              close: bool = False, hw: Tuple[Dict[str, Any], ...] = ()) -> GatewayStepResult:
@@ -251,7 +253,8 @@ class GatewayEngine:
         vx, vy, wz = self.chassis_vel
         return self._s2c("state", 0, now_s, {
             "mode": self.mode, "estop": self.estop, "mission": self.mission, "battery_mv": self.battery_mv,
-            "chassis": {"vx_mps": vx, "vy_mps": vy, "wz_radps": wz, "watchdog_tripped": self.watchdog_tripped},
+            "chassis": {"vx_mps": vx, "vy_mps": vy, "wz_radps": wz,
+                        "watchdog_tripped": bool(self.watchdog_tripped or self.rearm_required)},
             "arm": {"joints_deg": list(self.arm_joints_deg) if self.arm_joints_deg is not None else None,
                     "gripper_deg": self.gripper_deg,
                     "moving": self.arm_moving_until_s is not None and now_s < self.arm_moving_until_s},
@@ -293,11 +296,11 @@ class GatewayEngine:
             if not zero_queued:
                 hw.append({"kind": "zero_chassis"})
             if not self.watchdog_tripped:
-                self.chassis_vel, self.watchdog_tripped = (0.0, 0.0, 0.0), True
+                self.chassis_vel, self.watchdog_tripped, self.rearm_required = (0.0, 0.0, 0.0), True, True
                 replies.append((aid, self._s2c("event", 0, now_s,
                                 {"event": "WATCHDOG_STOP", "detail": "0.50s 内未收到行驶指令，已自动停轮"})))
         if self.arm_moving_until_s is not None and (now_s - self.last_session_msg_s) > self.profile.session_timeout_s:
-            self.arm_moving_until_s = None
+            self.arm_moving_until_s, self.rearm_required = None, True
             if "ARM_TIMEOUT" not in self._extra_faults:
                 self._extra_faults.append("ARM_TIMEOUT")
             hw.append({"kind": "stop_servos", "servo_ids": self.profile.all_servo_ids})
@@ -356,9 +359,9 @@ class GatewayEngine:
         if not isinstance(obj, Mapping):
             return self._err(conn_id, 0, now_s, "BAD_JSON", "顶层必须是 JSON 对象") if conn else GatewayStepResult()
 
-        # 最高优先级：先识别 stop，即使连接已从会话表移除也必须执行全车物理停机
+        # 最高优先级：先识别 stop，即使连接已从会话表移除也必须执行全车物理停机；绝不清除已有锁，一律要求零速 drive 重武装
         if obj.get("type") == "stop":
-            stop_cmd, self.watchdog_tripped = self._exec_full_stop(now_s), False
+            stop_cmd = self._exec_full_stop(now_s, latch_rearm=True)
             ack_seq = obj["seq"] if _in_int(obj.get("seq"), 1, 2147483647) else 0
             is_ctrl = (conn is not None and conn_id == self.active_conn_id and conn.authed)
             body = obj.get("body")
@@ -368,6 +371,9 @@ class GatewayEngine:
             if is_ctrl:
                 self.last_session_msg_s = now_s
                 reps.append((conn_id, self.build_state_frame(now_s)))
+            elif self.active_conn_id is not None and self.active_conn_id in self._conns:
+                # 旁路 stop 生效时同步向当前控制者推送最新 state，告知车辆已被停机并进入待归零状态
+                reps.append((self.active_conn_id, self.build_state_frame(now_s)))
             return GatewayStepResult(replies=tuple(reps), hw_commands=(stop_cmd,))
 
         if conn is None:
@@ -452,7 +458,8 @@ class GatewayEngine:
         conn.authed, conn.client_id, conn.last_seq = True, cid_str, seq
         conn.offset_samples = [(now_s, max(0, int(round(now_s * 1000))) - ts_ms)]
         conn.session_id, conn.video_ticket = secrets.token_hex(16), secrets.token_hex(32)
-        self.active_conn_id, self.last_session_msg_s, self.watchdog_tripped = cid, now_s, False
+        self.active_conn_id, self.last_session_msg_s = cid, now_s
+        self.watchdog_tripped, self.rearm_required = False, False
         self.drive_timeout.reset()
         self.arm_moving_until_s = None
         if not self.estop:
@@ -475,7 +482,7 @@ class GatewayEngine:
             return GatewayStepResult(replies=((cid, self._s2c("ack", seq, now_s,
                                      {"ok": True, "clamped": False, "detail": "pong"})),))
         if msg_type == "clear_estop":
-            self.estop, self.mode, self.mission, self.watchdog_tripped = False, "manual", "none", False
+            self.estop, self.mode, self.mission = False, "manual", "none"
             self._extra_faults.clear()
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": False, "detail": "estop_cleared"})
             return GatewayStepResult(replies=((cid, ack), (cid, self.build_state_frame(now_s))),
@@ -487,8 +494,8 @@ class GatewayEngine:
             return gate
 
         if msg_type == "set_mode":
-            stop_cmd = self._exec_full_stop(now_s)
-            self.watchdog_tripped, self.mode, self.mission = False, body["mode"], body["mission"]
+            stop_cmd = self._exec_full_stop(now_s, latch_rearm=False)
+            self.mode, self.mission = body["mode"], body["mission"]
             if self.mode == "auto":
                 self._stop_hold_until_s = -1.0  # 自主模式下不抢底盘话题
             ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": False, "detail": f"mode:{self.mode}"})
@@ -502,13 +509,14 @@ class GatewayEngine:
             return GatewayStepResult(replies=((cid, ack),), hw_commands=({"kind": "mission_param", "params": params},))
         if msg_type == "drive":
             vx, vy, wz = float(body["vx_mps"]), float(body["vy_mps"]), float(body["wz_radps"])
-            if self.watchdog_tripped:
+            if self.watchdog_tripped or self.rearm_required:
                 if vx == 0.0 and vy == 0.0 and wz == 0.0:
-                    self.watchdog_tripped, self.chassis_vel = False, (0.0, 0.0, 0.0)
+                    self.watchdog_tripped, self.rearm_required = False, False
+                    self.chassis_vel = (0.0, 0.0, 0.0)
                     self.drive_timeout.reset()
                     ack = self._s2c("ack", seq, now_s, {"ok": True, "clamped": False, "detail": "rearmed"})
                     return GatewayStepResult(replies=((cid, ack),), hw_commands=({"kind": "zero_chassis"},))
-                return self._err(cid, seq, now_s, "WATCHDOG_LATCHED", "看门狗跳闸后须先发零速或 stop 解锁")
+                return self._err(cid, seq, now_s, "WATCHDOG_LATCHED", "停机或跳闸后须先松手发送全零速 drive 解锁")
             cx, cy, cw = _clamp_sym(vx, p.max_vx_mps), _clamp_sym(vy, p.max_vy_mps), _clamp_sym(wz, p.max_wz_radps)
             self.chassis_vel = (cx, cy, cw)
             if (cx, cy, cw) == (0.0, 0.0, 0.0):
@@ -520,6 +528,8 @@ class GatewayEngine:
             return GatewayStepResult(replies=((cid, ack),),
                                      hw_commands=({"kind": "drive", "vx_mps": cx, "vy_mps": cy, "wz_radps": cw},))
         if msg_type == "arm_pose":
+            if self.watchdog_tripped or self.rearm_required:
+                return self._err(cid, seq, now_s, "WATCHDOG_LATCHED", "停机或跳闸后须先松手发送全零速 drive 解锁")
             if self.chassis_vel != (0.0, 0.0, 0.0):
                 return self._err(cid, seq, now_s, "MOTION_INTERLOCK", "底盘移动中禁止整臂复位")
             pose = body["pose"]
@@ -539,6 +549,8 @@ class GatewayEngine:
             return GatewayStepResult(replies=((cid, ack),), hw_commands=({
                 "kind": "arm_pose", "pose": pose, "joints_deg": targets, "duration_s": dur},))
         if msg_type == "arm_jog":
+            if self.watchdog_tripped or self.rearm_required:
+                return self._err(cid, seq, now_s, "WATCHDOG_LATCHED", "停机或跳闸后须先松手发送全零速 drive 解锁")
             j, target, dur, clamped = int(body["joint"]), float(body["target_deg"]), float(body["duration_s"]), False
             low, high = p.joint_limits_deg[j]
             if self.arm_joints_deg is not None and (j - 1) < len(self.arm_joints_deg):

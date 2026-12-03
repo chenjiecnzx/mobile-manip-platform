@@ -463,6 +463,90 @@ class AppGatewaySecurityAndSafetyUnitTest(unittest.TestCase):
                                    "body": {"client_id": "pad-02", "proof": p_new, "takeover": False}}, 12.0)
         self.assertEqual(r_new.replies[0][1]["type"], "auth_ok")
 
+    def test_stop_requires_zero_drive_rearm_across_scenarios_a_to_d(self) -> None:
+        """覆盖持续 150 ms 行驶指令流下的 A~D 四种急停与跳闸重武装场景。"""
+        eng, _ = _authed_engine(10.0, "192.168.149.20")
+        eng.on_connect(2, "192.168.149.30", 10.0)  # 旁路未鉴权设备
+
+        # 场景 A：控制者以 0.2 m/s 行驶中，旁路设备发 stop；20 ms 后控制者下一帧非零行驶及点动/整臂均被拒
+        r_d1 = eng.on_message(1, {"v": 1, "type": "drive", "seq": 2, "ts_ms": 10000,
+                                  "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.00)
+        self.assertEqual(r_d1.replies[0][1]["type"], "ack")
+
+        r_bystop = eng.on_message(2, {"type": "stop"}, 10.05)
+        self.assertIn({"kind": "full_stop", "servo_ids": (1, 2, 3, 4, 5, 10)}, r_bystop.hw_commands)
+        # 旁路连接只拿最小 ack，当前活跃控制者同步收到一条 state 通知（watchdog_tripped 为 True）
+        self.assertEqual([f["type"] for cid, f in r_bystop.replies if cid == 2], ["ack"])
+        ctrl_push = [f for cid, f in r_bystop.replies if cid == 1]
+        self.assertEqual(len(ctrl_push), 1)
+        self.assertEqual(ctrl_push[0]["type"], "state")
+        self.assertTrue(ctrl_push[0]["body"]["chassis"]["watchdog_tripped"])
+
+        r_a_drv = eng.on_message(1, {"v": 1, "type": "drive", "seq": 3, "ts_ms": 10070,
+                                     "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.07)
+        self.assertEqual(r_a_drv.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+        self.assertEqual(r_a_drv.hw_commands, ())
+
+        r_a_jog = eng.on_message(1, {"v": 1, "type": "arm_jog", "seq": 4, "ts_ms": 10100,
+                                     "body": {"joint": 1, "target_deg": 10.0, "duration_s": 0.5}}, 10.10)
+        self.assertEqual(r_a_jog.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+
+        r_a_pose = eng.on_message(1, {"v": 1, "type": "arm_pose", "seq": 5, "ts_ms": 10120,
+                                      "body": {"pose": "home"}}, 10.12)
+        self.assertEqual(r_a_pose.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+
+        # 控制者松手发送全零速 drive 后恢复行驶
+        r_a_zero = eng.on_message(1, {"v": 1, "type": "drive", "seq": 6, "ts_ms": 10200,
+                                      "body": {"vx_mps": 0.0, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.20)
+        self.assertEqual(r_a_zero.replies[0][1]["type"], "ack")
+        r_a_go = eng.on_message(1, {"v": 1, "type": "drive", "seq": 7, "ts_ms": 10350,
+                                    "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.35)
+        self.assertEqual(r_a_go.replies[0][1]["type"], "ack")
+
+        # 场景 B：控制者自己发普通 stop（不带 latch_estop），50 ms 后发非零行驶同样被拒，零速归零后恢复
+        eng.on_message(1, {"v": 1, "type": "stop", "seq": 8, "ts_ms": 10500, "body": {}}, 10.50)
+        r_b_drv = eng.on_message(1, {"v": 1, "type": "drive", "seq": 9, "ts_ms": 10550,
+                                     "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.55)
+        self.assertEqual(r_b_drv.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+        eng.on_message(1, {"v": 1, "type": "drive", "seq": 10, "ts_ms": 10700,
+                           "body": {"vx_mps": 0.0, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.70)
+        r_b_go = eng.on_message(1, {"v": 1, "type": "drive", "seq": 11, "ts_ms": 10850,
+                                    "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 10.85)
+        self.assertEqual(r_b_go.replies[0][1]["type"], "ack")
+
+        # 场景 C：控制者发 stop 且 latch_estop=true -> 返回 ESTOP_ACTIVE；clear_estop 后仍需零速归零才放行非零行驶
+        eng.on_message(1, {"v": 1, "type": "stop", "seq": 12, "ts_ms": 11000,
+                           "body": {"latch_estop": True}}, 11.00)
+        r_c_estop = eng.on_message(1, {"v": 1, "type": "drive", "seq": 13, "ts_ms": 11150,
+                                       "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 11.15)
+        self.assertEqual(r_c_estop.replies[0][1]["body"]["code"], "ESTOP_ACTIVE")
+        eng.on_message(1, {"v": 1, "type": "clear_estop", "seq": 14, "ts_ms": 11300, "body": {}}, 11.30)
+        r_c_latch = eng.on_message(1, {"v": 1, "type": "drive", "seq": 15, "ts_ms": 11350,
+                                       "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 11.35)
+        self.assertEqual(r_c_latch.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+        eng.on_message(1, {"v": 1, "type": "drive", "seq": 16, "ts_ms": 11500,
+                           "body": {"vx_mps": 0.0, "vy_mps": 0.0, "wz_radps": 0.0}}, 11.50)
+        r_c_go = eng.on_message(1, {"v": 1, "type": "drive", "seq": 17, "ts_ms": 11650,
+                                    "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 11.65)
+        self.assertEqual(r_c_go.replies[0][1]["type"], "ack")
+
+        # 场景 D：看门狗已跳闸等待松手归零时，旁路设备发 stop 绝不清除已有跳闸锁，后续非零行驶仍被拒
+        eng.on_tick(12.25)
+        self.assertTrue(eng.watchdog_tripped)
+        eng.on_message(2, {"type": "stop"}, 12.30)
+        self.assertTrue(eng.watchdog_tripped)
+        self.assertTrue(eng.rearm_required)
+        r_d_drv = eng.on_message(1, {"v": 1, "type": "drive", "seq": 18, "ts_ms": 12350,
+                                     "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 12.35)
+        self.assertEqual(r_d_drv.replies[0][1]["body"]["code"], "WATCHDOG_LATCHED")
+        eng.on_message(1, {"v": 1, "type": "drive", "seq": 19, "ts_ms": 12500,
+                           "body": {"vx_mps": 0.0, "vy_mps": 0.0, "wz_radps": 0.0}}, 12.50)
+        self.assertFalse(eng.watchdog_tripped)
+        self.assertFalse(eng.rearm_required)
+        r_d_go = eng.on_message(1, {"v": 1, "type": "drive", "seq": 20, "ts_ms": 12650,
+                                    "body": {"vx_mps": 0.2, "vy_mps": 0.0, "wz_radps": 0.0}}, 12.65)
+        self.assertEqual(r_d_go.replies[0][1]["type"], "ack")
+
 
 if __name__ == "__main__":
     unittest.main()
