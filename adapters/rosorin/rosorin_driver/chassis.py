@@ -38,7 +38,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Tuple
+
+from mmp_core.timeout import CmdTimeout
+
+__all__ = ["Geometry", "ROSORIN_PRO", "twist_to_motor_rps", "CmdTimeout"]
 
 
 @dataclass(frozen=True)
@@ -81,28 +85,3 @@ def twist_to_motor_rps(
         -rr * rps_per_mps + 0.0,
     )
 
-
-class CmdTimeout:
-    """底盘速度指令超时：超过 timeout_s 秒没有新指令，就该给四个电机发零速。
-
-    超时之后，每一拍 expired 都为真，零速会一直重发，单帧丢失也不要紧；
-    直到下一条指令到来才恢复。启动后还没收到过指令时也为真。
-
-    时刻 now 用单调时钟 time.monotonic()，单位秒；不用 ROS 时间，以免仿真时间跳变。
-    从最后一条指令到零速发出，最长延迟是 timeout_s 加一个定时器周期。
-    """
-
-    def __init__(self, timeout_s: float = 0.5) -> None:
-        # 无穷大等于关掉超时，NaN 会让比较永远为假，都不接受
-        if not (math.isfinite(timeout_s) and timeout_s > 0):
-            raise ValueError(f"超时 {timeout_s} 秒必须是正的有限值")
-        self.timeout_s = timeout_s          # 超时时间，秒；0.5 是初值，按实测调整
-        self._last: Optional[float] = None  # 最后一条指令的时刻，秒
-
-    def feed(self, now: float) -> None:
-        """收到一条有效的速度指令。"""
-        self._last = now
-
-    def expired(self, now: float) -> bool:
-        """为真表示这一拍要发零速。"""
-        return self._last is None or now - self._last > self.timeout_s
